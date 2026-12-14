@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+option csharp_namespace = "Inventory.Contracts.V1";
+
+import "google/protobuf/timestamp.proto";
+
+service InventoryService {
+  rpc GetStock (GetStockRequest) returns (StockSnapshot);
+  rpc ReserveStock (ReserveStockRequest) returns (ReservationResponse);
+  rpc ConfirmReservation (ConfirmReservationRequest) returns (ReservationResponse);
+  rpc ReleaseReservation (ReleaseReservationRequest) returns (ReservationResponse);
+  rpc WatchStock (WatchStockRequest) returns (stream StockEvent);
+}
+
+enum ReservationStatus {
+  RESERVATION_STATUS_UNSPECIFIED = 0;
+  RESERVATION_STATUS_PENDING = 1;
+  RESERVATION_STATUS_CONFIRMED = 2;
+  RESERVATION_STATUS_RELEASED = 3;
+  RESERVATION_STATUS_EXPIRED = 4;
+}
+
+enum StockEventType {
+  STOCK_EVENT_TYPE_UNSPECIFIED = 0;
+  STOCK_EVENT_TYPE_RESERVED = 1;
+  STOCK_EVENT_TYPE_CONFIRMED = 2;
+  STOCK_EVENT_TYPE_RELEASED = 3;
+  STOCK_EVENT_TYPE_EXPIRED = 4;
+}
+
+message GetStockRequest {
+  string sku = 1;
+}
+
+message StockSnapshot {
+  string sku = 1;
+  int32 available_quantity = 2;
+  int32 reserved_quantity = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
+
+message ReserveStockRequest {
+  string sku = 1;
+  int32 quantity = 2;
+  string order_id = 3;
+  string idempotency_key = 4;
+  int32 ttl_seconds = 5;
+}
+
+message ConfirmReservationRequest {
+  string reservation_id = 1;
+}
+
+message ReleaseReservationRequest {
+  string reservation_id = 1;
+  string reason = 2;
+}
+
+message ReservationResponse {
+  string reservation_id = 1;
+  string sku = 2;
+  int32 quantity = 3;
+  string order_id = 4;
+  ReservationStatus status = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  StockSnapshot stock = 7;
+}
+
+message WatchStockRequest {
+  repeated string skus = 1;
+}
+
+message StockEvent {
+  string event_id = 1;
+  string sku = 2;
+  StockEventType event_type = 3;
+  int32 quantity_delta = 4;
+  int32 available_quantity = 5;
+  int32 reserved_quantity = 6;
+  string reservation_id = 7;
+  google.protobuf.Timestamp occurred_at = 8;
+}
