@@ -24,8 +24,16 @@ builder.Services.AddSingleton(sp =>
         TimeSpan.FromSeconds(opts.MaxTtlSeconds),
         opts.MaxQuantityPerReservation);
 });
-builder.Services.AddSingleton<IStockStore, InMemoryStockStore>();
+builder.Services.AddSingleton<StockEventBroadcaster>();
+builder.Services.AddSingleton<IStockEventPublisher>(sp => sp.GetRequiredService<StockEventBroadcaster>());
+builder.Services.AddSingleton<IStockEventReader>(sp => sp.GetRequiredService<StockEventBroadcaster>());
+
+builder.Services.AddSingleton<InMemoryStockStore>();
+builder.Services.AddSingleton<IStockStore>(sp => sp.GetRequiredService<InMemoryStockStore>());
+builder.Services.AddSingleton<IReservationExpirer>(sp => sp.GetRequiredService<InMemoryStockStore>());
+
 builder.Services.AddSingleton<ReservationEngine>();
+builder.Services.AddHostedService<ReservationReaperService>();
 builder.Services.AddGrpc();
 
 var app = builder.Build();

@@ -10,6 +10,7 @@ public sealed class InventoryOptions
     public int MinTtlSeconds { get; set; } = 5;
     public int MaxTtlSeconds { get; set; } = 3600;
     public int MaxQuantityPerReservation { get; set; } = 1000;
+    public int ReaperIntervalSeconds { get; set; } = 5;
     public Dictionary<string, int> SeedStock { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -20,6 +21,11 @@ public sealed class InventoryOptionsValidator : IValidateOptions<InventoryOption
         if (options.MinTtlSeconds <= 0)
         {
             return ValidateOptionsResult.Fail("Inventory:MinTtlSeconds must be greater than zero.");
+        }
+
+        if (options.ReaperIntervalSeconds <= 0)
+        {
+            return ValidateOptionsResult.Fail("Inventory:ReaperIntervalSeconds must be greater than zero.");
         }
 
         if (options.DefaultTtlSeconds < options.MinTtlSeconds)

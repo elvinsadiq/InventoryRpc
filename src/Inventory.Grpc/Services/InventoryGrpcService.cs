@@ -1,6 +1,7 @@
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
 using Inventory.Contracts.V1;
+using Inventory.Core.Abstractions;
 using Inventory.Core.Domain;
 using Inventory.Core.Services;
 
@@ -9,14 +10,20 @@ namespace Inventory.Grpc.Services;
 public sealed class InventoryGrpcService : InventoryService.InventoryServiceBase
 {
     private readonly ReservationEngine _engine;
+    private readonly IStockEventReader _eventReader;
     private readonly ILogger<InventoryGrpcService> _logger;
 
-    public InventoryGrpcService(ReservationEngine engine, ILogger<InventoryGrpcService> logger)
+    public InventoryGrpcService(
+        ReservationEngine engine,
+        IStockEventReader eventReader,
+        ILogger<InventoryGrpcService> logger)
     {
         ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(eventReader);
         ArgumentNullException.ThrowIfNull(logger);
 
         _engine = engine;
+        _eventReader = eventReader;
         _logger = logger;
     }
 
@@ -100,11 +107,28 @@ public sealed class InventoryGrpcService : InventoryService.InventoryServiceBase
         return Task.FromResult(ToProto(result.Value));
     }
 
-    public override Task WatchStock(
+    public override async Task WatchStock(
         WatchStockRequest request,
         IServerStreamWriter<StockEvent> responseStream,
-        ServerCallContext context) =>
-        throw new RpcException(new Status(StatusCode.Unimplemented, "Stock watch streaming is not enabled yet."));
+        ServerCallContext context)
+    {
+        var normalizedSkus = request.Skus
+            .Where(static sku => !string.IsNullOrWhiteSpace(sku))
+            .Select(static sku => sku.Trim().ToUpperInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        using var subscription = _eventReader.Subscribe(normalizedSkus);
+
+        _logger.LogInformation(
+            "Opened WatchStock stream for {SkuFilter}",
+            normalizedSkus.Length == 0 ? "all SKUs" : string.Join(", ", normalizedSkus));
+
+        await foreach (var change in subscription.Reader.ReadAllAsync(context.CancellationToken))
+        {
+            await responseStream.WriteAsync(ToProto(change), context.CancellationToken);
+        }
+    }
 
     private static StockSnapshot ToProto(StockItem stock) =>
         new()
@@ -127,6 +151,19 @@ public sealed class InventoryGrpcService : InventoryService.InventoryServiceBase
             Stock = ToProto(outcome.Stock)
         };
 
+    private static StockEvent ToProto(StockChange change) =>
+        new()
+        {
+            EventId = change.EventId,
+            Sku = change.Sku,
+            EventType = ToProto(change.Kind),
+            QuantityDelta = change.AvailableDelta,
+            AvailableQuantity = change.AvailableQuantity,
+            ReservedQuantity = change.ReservedQuantity,
+            ReservationId = change.ReservationId,
+            OccurredAt = Timestamp.FromDateTimeOffset(change.OccurredAt)
+        };
+
     private static ReservationStatus ToProto(ReservationState state) =>
         state switch
         {
@@ -135,6 +172,16 @@ public sealed class InventoryGrpcService : InventoryService.InventoryServiceBase
             ReservationState.Released => ReservationStatus.Released,
             ReservationState.Expired => ReservationStatus.Expired,
             _ => ReservationStatus.Unspecified
+        };
+
+    private static StockEventType ToProto(StockChangeKind kind) =>
+        kind switch
+        {
+            StockChangeKind.Reserved => StockEventType.Reserved,
+            StockChangeKind.Confirmed => StockEventType.Confirmed,
+            StockChangeKind.Released => StockEventType.Released,
+            StockChangeKind.Expired => StockEventType.Expired,
+            _ => StockEventType.Unspecified
         };
 
     private static RpcException MapToRpcException(DomainError error)

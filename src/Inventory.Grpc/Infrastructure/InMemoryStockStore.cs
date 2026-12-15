@@ -6,16 +6,23 @@ using Microsoft.Extensions.Options;
 
 namespace Inventory.Grpc.Infrastructure;
 
-public sealed class InMemoryStockStore : IStockStore
+public sealed class InMemoryStockStore : IStockStore, IReservationExpirer
 {
     private readonly ConcurrentDictionary<string, StockState> _stock = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ReservationRecord> _reservations = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _idempotencyIndex = new(StringComparer.Ordinal);
+    private readonly IStockEventPublisher _eventPublisher;
 
-    public InMemoryStockStore(IOptions<InventoryOptions> options, TimeProvider timeProvider)
+    public InMemoryStockStore(
+        IOptions<InventoryOptions> options,
+        TimeProvider timeProvider,
+        IStockEventPublisher eventPublisher)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(eventPublisher);
+
+        _eventPublisher = eventPublisher;
 
         var now = timeProvider.GetUtcNow();
         foreach (var (sku, quantity) in options.Value.SeedStock)
@@ -54,6 +61,8 @@ public sealed class InMemoryStockStore : IStockStore
         }
 
         ReservationRecord? racedExisting = null;
+        ReservationOutcome? createdOutcome = null;
+        StockChange? pendingEvent = null;
 
         lock (state.SyncRoot)
         {
@@ -97,16 +106,30 @@ public sealed class InMemoryStockStore : IStockStore
                     state.ReservedQuantity += quantity;
                     state.UpdatedAt = now;
 
-                    return DomainResult<ReservationOutcome>.Success(
-                        new ReservationOutcome(reservation, state.ToSnapshot()));
+                    var snapshot = state.ToSnapshot();
+                    createdOutcome = new ReservationOutcome(reservation, snapshot);
+                    pendingEvent = CreateEvent(
+                        snapshot,
+                        StockChangeKind.Reserved,
+                        -quantity,
+                        reservation.ReservationId,
+                        now);
                 }
-
-                _reservations.TryRemove(reservation.ReservationId, out _);
-                if (_idempotencyIndex.TryGetValue(idempotencyKey, out var winnerId))
+                else
                 {
-                    _reservations.TryGetValue(winnerId, out racedExisting);
+                    _reservations.TryRemove(reservation.ReservationId, out _);
+                    if (_idempotencyIndex.TryGetValue(idempotencyKey, out var winnerId))
+                    {
+                        _reservations.TryGetValue(winnerId, out racedExisting);
+                    }
                 }
             }
+        }
+
+        if (createdOutcome is not null)
+        {
+            _eventPublisher.Publish(pendingEvent!);
+            return DomainResult<ReservationOutcome>.Success(createdOutcome);
         }
 
         return racedExisting is not null
@@ -142,6 +165,9 @@ public sealed class InMemoryStockStore : IStockStore
                 $"SKU '{initial.Sku}' was not found.");
         }
 
+        DomainResult<ReservationOutcome> result;
+        StockChange? pendingEvent = null;
+
         lock (state.SyncRoot)
         {
             if (!_reservations.TryGetValue(reservationId, out var current))
@@ -171,28 +197,103 @@ public sealed class InMemoryStockStore : IStockStore
                 state.ReservedQuantity = Math.Max(0, state.ReservedQuantity - current.Quantity);
                 state.UpdatedAt = now;
 
-                return DomainResult<ReservationOutcome>.Failure(
+                pendingEvent = CreateEvent(
+                    state.ToSnapshot(),
+                    StockChangeKind.Expired,
+                    current.Quantity,
+                    reservationId,
+                    now);
+
+                result = DomainResult<ReservationOutcome>.Failure(
                     DomainErrorCode.InvalidStateTransition,
                     $"Reservation '{reservationId}' expired at {current.ExpiresAt:O}.");
             }
-
-            if (targetState == ReservationState.Confirmed)
-            {
-                state.ReservedQuantity = Math.Max(0, state.ReservedQuantity - current.Quantity);
-                state.UpdatedAt = now;
-            }
             else
             {
+                StockChangeKind changeKind;
+                int availableDelta;
+
+                if (targetState == ReservationState.Confirmed)
+                {
+                    state.ReservedQuantity = Math.Max(0, state.ReservedQuantity - current.Quantity);
+                    state.UpdatedAt = now;
+                    changeKind = StockChangeKind.Confirmed;
+                    availableDelta = 0;
+                }
+                else
+                {
+                    state.AvailableQuantity += current.Quantity;
+                    state.ReservedQuantity = Math.Max(0, state.ReservedQuantity - current.Quantity);
+                    state.UpdatedAt = now;
+                    changeKind = StockChangeKind.Released;
+                    availableDelta = current.Quantity;
+                }
+
+                var updated = current with { State = targetState };
+                _reservations[reservationId] = updated;
+
+                var snapshot = state.ToSnapshot();
+                pendingEvent = CreateEvent(snapshot, changeKind, availableDelta, reservationId, now);
+                result = DomainResult<ReservationOutcome>.Success(new ReservationOutcome(updated, snapshot));
+            }
+        }
+
+        if (pendingEvent is not null)
+        {
+            _eventPublisher.Publish(pendingEvent);
+        }
+
+        return result;
+    }
+
+    public int ExpireDue(DateTimeOffset now)
+    {
+        var expiredCount = 0;
+
+        foreach (var (reservationId, candidate) in _reservations)
+        {
+            if (candidate.State != ReservationState.Pending || candidate.ExpiresAt > now)
+            {
+                continue;
+            }
+
+            if (!_stock.TryGetValue(candidate.Sku, out var state))
+            {
+                continue;
+            }
+
+            StockChange? expiredEvent = null;
+
+            lock (state.SyncRoot)
+            {
+                if (!_reservations.TryGetValue(reservationId, out var current) ||
+                    current.State != ReservationState.Pending ||
+                    current.ExpiresAt > now)
+                {
+                    continue;
+                }
+
+                _reservations[reservationId] = current with { State = ReservationState.Expired };
                 state.AvailableQuantity += current.Quantity;
                 state.ReservedQuantity = Math.Max(0, state.ReservedQuantity - current.Quantity);
                 state.UpdatedAt = now;
+
+                expiredEvent = CreateEvent(
+                    state.ToSnapshot(),
+                    StockChangeKind.Expired,
+                    current.Quantity,
+                    reservationId,
+                    now);
             }
 
-            var updated = current with { State = targetState };
-            _reservations[reservationId] = updated;
-
-            return DomainResult<ReservationOutcome>.Success(new ReservationOutcome(updated, state.ToSnapshot()));
+            if (expiredEvent is not null)
+            {
+                _eventPublisher.Publish(expiredEvent);
+                expiredCount++;
+            }
         }
+
+        return expiredCount;
     }
 
     private DomainResult<ReservationOutcome> ReplayOrConflict(
@@ -215,6 +316,22 @@ public sealed class InMemoryStockStore : IStockStore
 
         return DomainResult<ReservationOutcome>.Success(new ReservationOutcome(existing, snapshot));
     }
+
+    private static StockChange CreateEvent(
+        StockItem snapshot,
+        StockChangeKind kind,
+        int availableDelta,
+        string reservationId,
+        DateTimeOffset occurredAt) =>
+        new(
+            Guid.NewGuid().ToString("N"),
+            snapshot.Sku,
+            kind,
+            availableDelta,
+            snapshot.AvailableQuantity,
+            snapshot.ReservedQuantity,
+            reservationId,
+            occurredAt);
 
     private sealed class StockState(string sku, int availableQuantity, int reservedQuantity, DateTimeOffset updatedAt)
     {
